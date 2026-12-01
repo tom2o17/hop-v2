@@ -61,10 +61,13 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
             if (_hopMessage.dstGas < 400_000) _hopMessage.dstGas = 400_000;
             uint128 fraxtalGas = 1_000_000;
             if (_hopMessage.dstGas > fraxtalGas && _hopMessage.dstEid == FRAXTAL_EID) fraxtalGas = _hopMessage.dstGas;
-            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, fraxtalGas, _composeValue);
+            // The value is dropped on the chain that runs the compose. Bound for another remote chain, the hub
+            // runs only the forwarding compose and pays the second leg, value included, from its own balance.
+            uint128 fraxtalValue = _hopMessage.dstEid == FRAXTAL_EID ? _composeValue : 0;
+            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, fraxtalGas, fraxtalValue);
             sendParam.extraOptions = options;
 
-            sendParam.composeMsg = abi.encode(_hopMessage);
+            sendParam.composeMsg = _encodeHopMessage(_hopMessage, _composeValue);
         }
     }
 
@@ -90,7 +93,9 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
         if (isDuplicateMessage) return;
 
         // Extract the composed message from the delivered message using the MsgCodec
-        HopMessage memory hopMessage = abi.decode(OFTComposeMsgCodec.composeMsg(_message), (HopMessage));
+        (HopMessage memory hopMessage, uint128 composeValue) = _decodeHopMessage(
+            OFTComposeMsgCodec.composeMsg(_message)
+        );
         uint256 amountLD = OFTComposeMsgCodec.amountLD(_message);
 
         // An untrusted hop message means that the composer on the source chain is not the RemoteHop.  When the composer
@@ -101,8 +106,7 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
             hopMessage.sender = OFTComposeMsgCodec.composeFrom(_message);
         }
 
-        // msg.value is the compose value the source requested, delivered by the executor
-        _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _value: msg.value });
+        _deliverCompose({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _composeValue: composeValue });
 
         emit Hop(_oft, address(uint160(uint256(hopMessage.recipient))), amountLD);
     }

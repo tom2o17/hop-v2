@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-/// @notice Sends that carry native value to the destination composer. The value is delivered by the LayerZero
-///         executor as the lzCompose msg.value and forwarded by the destination hop to IHopComposerPayable.hopCompose.
-/// @dev Supported only where the destination hop itself runs the compose: Fraxtal from a remote chain, a remote
-///      chain from Fraxtal, and a local send. A remote to remote send goes through the Fraxtal hub and reverts.
+/// @notice Sends that carry native value to the destination composer. The value is encoded in the hop message,
+///         delivered by the LayerZero executor as the lzCompose msg.value, and forwarded by the destination hop to
+///         IHopComposerPayable.hopCompose. The destination hop reverts a delivery that brings less than the encoded
+///         value, which leaves the compose retryable.
+/// @dev Any route is supported. A remote to remote send is forwarded by the Fraxtal hub, which pays the second leg
+///      and the value from its balance; quoteWithComposeValue() at the source includes both.
 interface IHopComposeValue {
     function sendOFTWithComposeValue(
         address _oft,

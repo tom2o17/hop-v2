@@ -4,6 +4,7 @@ pragma solidity ^0.8.19;
 import "frax-std/FraxTest.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { OFTComposeMsgCodec } from "@layerzerolabs/oft-evm/contracts/libs/OFTComposeMsgCodec.sol";
+import { IMessagingComposer } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessagingComposer.sol";
 import { FraxtalHopV201 } from "src/contracts/hop/FraxtalHopV201.sol";
 import { RemoteHopV201 } from "src/contracts/hop/RemoteHopV201.sol";
 import { HopV201 } from "src/contracts/hop/HopV201.sol";
@@ -34,6 +35,15 @@ contract NonPayableComposer is IHopComposer {
     }
 }
 
+interface IExecutorFee {
+    function getFee(
+        uint32 _dstEid,
+        address _sender,
+        uint256 _calldataSize,
+        bytes calldata _options
+    ) external view returns (uint256);
+}
+
 interface IProxyAdmin {
     function owner() external view returns (address);
     function upgradeAndCall(address proxy, address implementation, bytes memory data) external payable;
@@ -62,17 +72,64 @@ abstract contract ComposeValueForkBase is FraxTest {
         uint256 _amount,
         uint64 _nonce
     ) internal pure returns (bytes memory) {
-        bytes memory hopMessage = abi.encode(
-            HopMessage({
-                srcEid: _srcEid,
-                dstEid: _dstEid,
-                dstGas: 400_000,
-                sender: bytes32(uint256(uint160(address(0xA11CE)))),
-                recipient: bytes32(uint256(uint160(_recipient))),
-                data: _data
-            })
-        );
+        return _composeMessage(_srcEid, _dstEid, _composeFrom, _recipient, _data, _amount, _nonce, 0);
+    }
+
+    /// @dev Compose message as the source hop encodes it: (HopMessage) without value, (HopMessage, value) with.
+    function _composeMessage(
+        uint32 _srcEid,
+        uint32 _dstEid,
+        bytes32 _composeFrom,
+        address _recipient,
+        bytes memory _data,
+        uint256 _amount,
+        uint64 _nonce,
+        uint128 _value
+    ) internal pure returns (bytes memory) {
+        HopMessage memory m = HopMessage({
+            srcEid: _srcEid,
+            dstEid: _dstEid,
+            dstGas: 400_000,
+            sender: bytes32(uint256(uint160(address(0xA11CE)))),
+            recipient: bytes32(uint256(uint160(_recipient))),
+            data: _data
+        });
+        bytes memory hopMessage = _value == 0 ? abi.encode(m) : abi.encode(m, _value);
         return OFTComposeMsgCodec.encode(_nonce, _srcEid, _amount, abi.encodePacked(_composeFrom, hopMessage));
+    }
+
+    /// @dev Last PacketSent the endpoint emitted: guid, options and the OFT compose payload (the hop message).
+    function _sentPacket() internal returns (bytes32 guid, bytes memory options, bytes memory composeMsg) {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = logs.length; i > 0; --i) {
+            if (logs[i - 1].topics[0] == PACKET_SENT) {
+                bytes memory payload;
+                (payload, options, ) = abi.decode(logs[i - 1].data, (bytes, bytes, address));
+                // PacketV1 header (81) | guid (32) | OFT message: sendTo (32) | amountSD (8) | composeFrom (32) | composeMsg
+                guid = bytes32(_slice(payload, 81, 32));
+                composeMsg = _slice(payload, 81 + 32 + 72, payload.length - (81 + 32 + 72));
+                return (guid, options, composeMsg);
+            }
+        }
+        revert("no PacketSent");
+    }
+
+    function _slice(bytes memory _b, uint256 _start, uint256 _len) internal pure returns (bytes memory out) {
+        out = new bytes(_len);
+        for (uint256 i; i < _len; ++i) out[i] = _b[_start + i];
+    }
+
+    /// @dev Queue a compose at the real endpoint as the OFT would after lzReceive, so tests go through
+    ///      EndpointV2.lzCompose exactly as an executor (or anyone else) would.
+    function _queueCompose(
+        address _endpoint,
+        address _oft,
+        address _hop,
+        bytes32 _guid,
+        bytes memory _message
+    ) internal {
+        vm.prank(_oft);
+        IMessagingComposer(_endpoint).sendCompose(_hop, _guid, 0, _message);
     }
 
     /// @dev Options of the last PacketSent the endpoint emitted.
@@ -136,7 +193,8 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
             address(composer),
             hex"01",
             100e18,
-            1
+            1,
+            7 ether
         );
 
         vm.prank(endpoint);
@@ -158,7 +216,8 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
             address(legacy),
             hex"01",
             1e18,
-            2
+            2,
+            1 ether
         );
 
         vm.prank(endpoint);
@@ -186,6 +245,106 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
         hub.lzCompose(FRXUSD_OFT, bytes32(0), message, address(0), "");
 
         assertEq(legacy.calls(), 1, "legacy composer called");
+    }
+
+    /// @dev (a) A delivery that brings less than the encoded value reverts before the composer runs.
+    function test_lzCompose_valueBelowEncoded_reverts() public {
+        deal(FRXUSD, address(hub), IERC20(FRXUSD).balanceOf(address(hub)) + 1e18);
+        bytes memory message = _composeMessage(
+            ETHEREUM_EID,
+            FRAXTAL_EID,
+            ethereumHop,
+            address(composer),
+            hex"01",
+            1e18,
+            4,
+            1 ether
+        );
+
+        vm.prank(endpoint);
+        vm.expectRevert(HopV201.InsufficientComposeValue.selector);
+        hub.lzCompose{ value: 1 ether - 1 }(FRXUSD_OFT, bytes32(0), message, address(0), "");
+        assertEq(composer.lastValue(), 0, "composer not run");
+    }
+
+    /// @dev (b) Front-run through the real endpoint: anyone executes the queued compose with no value. It reverts,
+    ///      the endpoint keeps the compose queued and the hop does not mark it processed, so the executor's
+    ///      delivery with the value still goes through.
+    function test_lzCompose_frontRunWithoutValue_staysRetryable() public {
+        deal(FRXUSD, address(hub), IERC20(FRXUSD).balanceOf(address(hub)) + 1e18);
+        bytes memory message = _composeMessage(
+            ETHEREUM_EID,
+            FRAXTAL_EID,
+            ethereumHop,
+            address(composer),
+            hex"01",
+            1e18,
+            5,
+            2 ether
+        );
+        bytes32 guid = keccak256("frontrun");
+        _queueCompose(endpoint, FRXUSD_OFT, address(hub), guid, message);
+        IMessagingComposer ep = IMessagingComposer(endpoint);
+
+        address attacker = makeAddr("attacker");
+        vm.prank(attacker);
+        vm.expectRevert(HopV201.InsufficientComposeValue.selector);
+        ep.lzCompose(FRXUSD_OFT, address(hub), guid, 0, message, "");
+
+        assertEq(ep.composeQueue(FRXUSD_OFT, address(hub), guid, 0), keccak256(message), "still queued");
+        bytes32 hash = keccak256(abi.encode(FRXUSD_OFT, ETHEREUM_EID, uint64(5), ethereumHop));
+        assertFalse(hub.messageProcessed(hash), "not marked processed");
+
+        address executor = makeAddr("executor");
+        deal(executor, 2 ether);
+        vm.prank(executor);
+        ep.lzCompose{ value: 2 ether }(FRXUSD_OFT, address(hub), guid, 0, message, "");
+
+        assertEq(composer.lastValue(), 2 ether, "value delivered on retry");
+        assertEq(composer.lastAmount(), 1e18, "tokens delivered on retry");
+        assertEq(ep.composeQueue(FRXUSD_OFT, address(hub), guid, 0), bytes32(uint256(1)), "delivered");
+        assertTrue(hub.messageProcessed(hash), "processed");
+    }
+
+    /// @dev (c) Exactly the encoded value reaches the composer; any excess stays on the hub.
+    function test_lzCompose_excessValueStaysOnHub() public {
+        deal(FRXUSD, address(hub), IERC20(FRXUSD).balanceOf(address(hub)) + 1e18);
+        uint256 hubNative = address(hub).balance;
+        bytes memory message = _composeMessage(
+            ETHEREUM_EID,
+            FRAXTAL_EID,
+            ethereumHop,
+            address(composer),
+            hex"01",
+            1e18,
+            6,
+            1 ether
+        );
+
+        vm.prank(endpoint);
+        hub.lzCompose{ value: 3 ether }(FRXUSD_OFT, bytes32(0), message, address(0), "");
+
+        assertEq(composer.lastValue(), 1 ether, "exactly the encoded value");
+        assertEq(address(hub).balance, hubNative + 2 ether, "excess kept by the hub");
+    }
+
+    /// @dev A message without encoded value calls the composer without value, whatever msg.value the caller sends.
+    function test_lzCompose_legacyMessage_ignoresMsgValue() public {
+        deal(FRXUSD, address(hub), IERC20(FRXUSD).balanceOf(address(hub)) + 1e18);
+        bytes memory message = _composeMessage(
+            ETHEREUM_EID,
+            FRAXTAL_EID,
+            ethereumHop,
+            address(legacy),
+            hex"01",
+            1e18,
+            7
+        );
+
+        vm.prank(endpoint);
+        hub.lzCompose{ value: 1 ether }(FRXUSD_OFT, bytes32(0), message, address(0), "");
+
+        assertEq(legacy.calls(), 1, "non-payable composer called");
     }
 
     /// @dev A local send forwards exactly the compose value and refunds the rest of msg.value.
@@ -249,8 +408,12 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
         hub.sendOFTWithComposeValue{ value: withValue }(FRXUSD_OFT, BASE_EID, to, 10e18, dstGas, hex"01", value);
         vm.stopPrank();
 
-        // compose option body: index 0, gas, value
-        assertTrue(_contains(_sentOptions(), abi.encodePacked(uint16(0), dstGas, value)), "value in compose option");
+        // compose option body: index 0, gas, value; and the value is encoded in the hop message itself
+        (, bytes memory options, bytes memory composeMsg) = _sentPacket();
+        assertTrue(_contains(options, abi.encodePacked(uint16(0), dstGas, value)), "value in compose option");
+        (HopMessage memory m, uint128 encodedValue) = abi.decode(composeMsg, (HopMessage, uint128));
+        assertEq(encodedValue, value, "value in hop message");
+        assertEq(m.dstEid, BASE_EID, "dstEid");
     }
 
     function test_valueWithoutData_reverts() public {
@@ -309,19 +472,73 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
         hop.quoteWithComposeValue(FRXUSD_OFT, FRAXTAL_EID, TO, 100e18, 1_000_000, hex"01", 1_000 ether);
     }
 
-    /// @dev Remote -> remote is composed on the Fraxtal hub, which pays the second leg, so value cannot reach B.
-    function test_remoteToRemote_reverts() public {
-        vm.expectRevert(HopV201.ComposeValueUnsupported.selector);
-        hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 100e18, 400_000, hex"01", 1);
+    /// @dev Remote -> remote: the first leg drops no value on Fraxtal, the value rides in the hop message, and the
+    ///      quote adds the hub's second-leg charge for it.
+    function test_remoteToRemote_valueInMessageAndQuote() public {
+        uint128 value = 0.001 ether; // ETH-denominated on Base
+        uint256 plain = hop.quote(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01");
+        uint256 withValue = hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", value);
+        assertGt(withValue, plain, "second-leg value is charged");
+        assertEq(hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", 0), plain, "zero value");
 
         address user = makeAddr("user");
         deal(FRXUSD, user, 1e18);
-        deal(user, 1 ether);
+        deal(user, withValue);
         vm.startPrank(user);
         IERC20(FRXUSD).approve(address(hop), 1e18);
-        vm.expectRevert(HopV201.ComposeValueUnsupported.selector);
-        hop.sendOFTWithComposeValue{ value: 1 ether }(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", 1);
+        vm.expectRevert(HopV201.InsufficientFee.selector);
+        hop.sendOFTWithComposeValue{ value: withValue - 1 }(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", value);
+        vm.recordLogs();
+        hop.sendOFTWithComposeValue{ value: withValue }(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", value);
         vm.stopPrank();
+
+        (, bytes memory options, bytes memory composeMsg) = _sentPacket();
+        // compose option without a value field: executor worker 1, length 19, type 3, index 0, gas
+        assertTrue(
+            _contains(options, abi.encodePacked(uint8(1), uint16(19), uint8(3), uint16(0), uint128(1_000_000))),
+            "no value dropped on the hub"
+        );
+        (HopMessage memory m, uint128 encodedValue) = abi.decode(composeMsg, (HopMessage, uint128));
+        assertEq(encodedValue, value, "value in hop message");
+        assertEq(m.dstEid, BASE_EID, "final destination");
+    }
+
+    /// @dev (a) + (b) on a remote hop: a delivery with less than the encoded value reverts and stays queued.
+    function test_lzCompose_frontRunWithoutValue_staysRetryable() public {
+        PayableComposer composer = new PayableComposer();
+        address endpoint = hop.endpoint();
+        bytes32 hub = hop.remoteHop(FRAXTAL_EID);
+        deal(FRXUSD, address(hop), IERC20(FRXUSD).balanceOf(address(hop)) + 5e18);
+        bytes memory message = _composeMessage(
+            FRAXTAL_EID,
+            ETHEREUM_EID,
+            hub,
+            address(composer),
+            hex"01",
+            5e18,
+            2,
+            0.01 ether
+        );
+        bytes32 guid = keccak256("frontrun-remote");
+        _queueCompose(endpoint, FRXUSD_OFT, address(hop), guid, message);
+        IMessagingComposer ep = IMessagingComposer(endpoint);
+
+        address attacker = makeAddr("attacker");
+        deal(attacker, 1 ether);
+        vm.startPrank(attacker);
+        vm.expectRevert(HopV201.InsufficientComposeValue.selector);
+        ep.lzCompose(FRXUSD_OFT, address(hop), guid, 0, message, "");
+        vm.expectRevert(HopV201.InsufficientComposeValue.selector);
+        ep.lzCompose{ value: 0.01 ether - 1 }(FRXUSD_OFT, address(hop), guid, 0, message, "");
+        vm.stopPrank();
+        assertEq(ep.composeQueue(FRXUSD_OFT, address(hop), guid, 0), keccak256(message), "still queued");
+
+        address executor = makeAddr("executor");
+        deal(executor, 0.01 ether);
+        vm.prank(executor);
+        ep.lzCompose{ value: 0.01 ether }(FRXUSD_OFT, address(hop), guid, 0, message, "");
+        assertEq(composer.lastValue(), 0.01 ether, "value delivered on retry");
+        assertEq(composer.lastAmount(), 5e18, "tokens delivered on retry");
     }
 
     /// @dev Fraxtal -> Ethereum: the remote hop forwards the delivered value to the composer.
@@ -337,7 +554,8 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
             address(composer),
             hex"01",
             5e18,
-            1
+            1,
+            0.01 ether
         );
 
         vm.prank(endpoint);
@@ -345,5 +563,175 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
 
         assertEq(composer.lastValue(), 0.01 ether, "value delivered");
         assertEq(composer.lastAmount(), 5e18, "tokens delivered");
+    }
+}
+
+/// @dev Sei -> Fraxtal hub -> Ethereum with compose value, across three forks of the live hops upgraded in place.
+contract RemoteToRemoteComposeValueForkTest is ComposeValueForkBase {
+    uint32 internal constant SEI_EID = 30_280;
+    address internal constant HOP = 0x0000006D38568b00B457580b734e0076C62de659; // every spoke
+    address internal constant HUB = 0x00000000e18aFc20Afe54d4B2C8688bB60c06B36;
+    address internal constant SEI_FRXUSD_OFT = 0x80Eede496655FB9047dd39d9f418d5483ED600df; // OFT is the token
+    address internal constant FRAXTAL_FRXUSD_OFT = 0x96A394058E2b84A89bac9667B19661Ed003cF5D4;
+    address internal constant FRAXTAL_FRXUSD = 0xFc00000000000000000000000000000000000001;
+    address internal constant ETH_FRXUSD_OFT = 0x566a6442A5A6e9895B9dCA97cC7879D632c6e4B0;
+    address internal constant ETH_FRXUSD = 0xCAcd6fd266aF91b8AeD52aCCc382b4e165586E29;
+    address internal constant COMPOSER = address(0xC0DE);
+
+    uint256 internal seiFork;
+    uint256 internal fraxtalFork;
+    uint256 internal ethFork;
+
+    function setUp() public {
+        seiFork = vm.createFork(vm.envOr("SEI_MAINNET_URL", string("https://sei-evm-rpc.publicnode.com")));
+        fraxtalFork = vm.createFork(vm.envOr("FRAXTAL_MAINNET_URL", string("https://rpc.frax.com")));
+        ethFork = vm.createFork(vm.envOr("ETHEREUM_MAINNET_URL", string("https://ethereum-rpc.publicnode.com")));
+        vm.selectFork(seiFork);
+        _upgrade(HOP, address(new RemoteHopV201()));
+        vm.selectFork(fraxtalFork);
+        _upgrade(HUB, address(new FraxtalHopV201()));
+        vm.selectFork(ethFork);
+        _upgrade(HOP, address(new RemoteHopV201()));
+        vm.etch(COMPOSER, type(PayableComposer).runtimeCode);
+    }
+
+    /// @dev The Sei executor's charge for delivering _value on Ethereum, with no hop multiplier applied.
+    function _rawValueFee(
+        RemoteHopV201 _hop,
+        uint32 _dstEid,
+        uint128 _dstGas,
+        uint128 _value
+    ) internal view returns (uint256) {
+        bytes memory base = _hop.executorOptions(_dstEid);
+        if (base.length == 0) base = hex"01001101000000000000000000000000000493E0";
+        IExecutorFee ex = IExecutorFee(_hop.EXECUTOR());
+        uint256 withValue = ex.getFee(
+            _dstEid,
+            address(_hop),
+            393,
+            abi.encodePacked(base, hex"010023030000", _dstGas, _value)
+        );
+        uint256 without = ex.getFee(_dstEid, address(_hop), 393, abi.encodePacked(base, hex"010013030000", _dstGas));
+        return withValue - without;
+    }
+
+    function test_seiToEthereum_composeValueThroughHub() public {
+        uint128 value = 0.002 ether; // ETH on Ethereum
+        uint128 dstGas = 400_000;
+        uint256 amount = 10e18;
+        bytes32 to = bytes32(uint256(uint160(COMPOSER)));
+
+        // Leg 1, on Sei: the user pays the first leg plus the hub's second leg, value included, up front.
+        vm.selectFork(seiFork);
+        RemoteHopV201 seiHop = RemoteHopV201(payable(HOP));
+        uint256 plain = seiHop.quote(SEI_FRXUSD_OFT, ETHEREUM_EID, to, amount, dstGas, hex"01");
+        uint256 total = seiHop.quoteWithComposeValue(SEI_FRXUSD_OFT, ETHEREUM_EID, to, amount, dstGas, hex"01", value);
+        assertGt(total, plain, "value is charged at the source");
+        // The value is charged at the executor's own rate, not discounted by the lane's executor multiplier (which
+        // calibrates gas only and is below 1x on Sei -> Ethereum): the hub pays the full value on the second leg.
+        assertGe(total - plain, _rawValueFee(seiHop, ETHEREUM_EID, dstGas, value), "value not discounted");
+
+        address user = makeAddr("user");
+        deal(SEI_FRXUSD_OFT, user, amount);
+        deal(user, total);
+        uint256 hopNative = HOP.balance;
+        vm.startPrank(user);
+        IERC20(SEI_FRXUSD_OFT).approve(HOP, amount);
+        vm.expectRevert(HopV201.InsufficientFee.selector);
+        seiHop.sendOFTWithComposeValue{ value: total - 1 }(
+            SEI_FRXUSD_OFT,
+            ETHEREUM_EID,
+            to,
+            amount,
+            dstGas,
+            hex"01",
+            value
+        );
+        vm.recordLogs();
+        seiHop.sendOFTWithComposeValue{ value: total }(
+            SEI_FRXUSD_OFT,
+            ETHEREUM_EID,
+            to,
+            amount,
+            dstGas,
+            hex"01",
+            value
+        );
+        vm.stopPrank();
+        assertEq(user.balance, 0, "user paid the full quote");
+        uint256 hopFeeKept = HOP.balance - hopNative;
+        // what the spoke keeps is the hub's second-leg charge; with value it exceeds the plain hop fee
+        assertGt(
+            HOP.balance - hopNative,
+            seiHop.quoteHop(ETHEREUM_EID, dstGas, hex"01"),
+            "second leg priced with value"
+        );
+
+        (, bytes memory options1, bytes memory composeMsg1) = _sentPacket();
+        // compose option without a value field: executor worker 1, length 19, type 3, index 0, gas
+        assertTrue(
+            _contains(options1, abi.encodePacked(uint8(1), uint16(19), uint8(3), uint16(0), uint128(1_000_000))),
+            "no value dropped on the hub"
+        );
+        (HopMessage memory m1, uint128 v1) = abi.decode(composeMsg1, (HopMessage, uint128));
+        assertEq(v1, value, "leg 1 carries the value in the hop message");
+        assertEq(m1.srcEid, SEI_EID, "srcEid");
+        assertEq(m1.dstEid, ETHEREUM_EID, "dstEid");
+
+        // Leg 2, on Fraxtal: the hub forwards to Ethereum and pays the second leg, value included, from its balance.
+        vm.selectFork(fraxtalFork);
+        FraxtalHopV201 hub = FraxtalHopV201(payable(HUB));
+        deal(FRAXTAL_FRXUSD, HUB, IERC20(FRAXTAL_FRXUSD).balanceOf(HUB) + amount);
+        address fraxtalEndpoint = hub.endpoint();
+        bytes memory message1 = OFTComposeMsgCodec.encode(
+            1,
+            SEI_EID,
+            amount,
+            abi.encodePacked(hub.remoteHop(SEI_EID), composeMsg1)
+        );
+        uint256 hubNative = HUB.balance;
+        vm.recordLogs();
+        vm.prank(fraxtalEndpoint);
+        hub.lzCompose(FRAXTAL_FRXUSD_OFT, bytes32(0), message1, address(0), "");
+        assertLt(HUB.balance, hubNative, "hub paid the second leg");
+        emit log_named_uint("hub second-leg cost (FRAX wei)", hubNative - HUB.balance);
+        emit log_named_uint("second-leg fee kept by the Sei hop (SEI wei)", hopFeeKept);
+
+        (bytes32 guid2, bytes memory options2, bytes memory composeMsg2) = _sentPacket();
+        assertTrue(_contains(options2, abi.encodePacked(uint16(0), dstGas, value)), "value dropped on Ethereum");
+        (HopMessage memory m2, uint128 v2) = abi.decode(composeMsg2, (HopMessage, uint128));
+        assertEq(v2, value, "leg 2 carries the value in the hop message");
+        assertEq(m2.srcEid, SEI_EID, "original srcEid kept");
+        assertEq(m2.recipient, to, "recipient kept");
+
+        // Final delivery, on Ethereum, through the real endpoint: a front-run without value reverts and stays
+        // queued; the executor's delivery with the value reaches the composer.
+        vm.selectFork(ethFork);
+        RemoteHopV201 ethHop = RemoteHopV201(payable(HOP));
+        address ethEndpoint = ethHop.endpoint();
+        deal(ETH_FRXUSD, HOP, IERC20(ETH_FRXUSD).balanceOf(HOP) + amount);
+        bytes memory message2 = OFTComposeMsgCodec.encode(
+            1,
+            FRAXTAL_EID,
+            amount,
+            abi.encodePacked(ethHop.remoteHop(FRAXTAL_EID), composeMsg2)
+        );
+        _queueCompose(ethEndpoint, ETH_FRXUSD_OFT, HOP, guid2, message2);
+        IMessagingComposer ep = IMessagingComposer(ethEndpoint);
+
+        vm.prank(makeAddr("attacker"));
+        vm.expectRevert(HopV201.InsufficientComposeValue.selector);
+        ep.lzCompose(ETH_FRXUSD_OFT, HOP, guid2, 0, message2, "");
+        assertEq(ep.composeQueue(ETH_FRXUSD_OFT, HOP, guid2, 0), keccak256(message2), "still queued");
+
+        address executor = makeAddr("executor");
+        deal(executor, value);
+        vm.prank(executor);
+        ep.lzCompose{ value: value }(ETH_FRXUSD_OFT, HOP, guid2, 0, message2, "");
+
+        PayableComposer composer = PayableComposer(COMPOSER);
+        assertEq(composer.lastValue(), value, "value reached the Ethereum composer");
+        assertEq(composer.lastAmount(), amount, "tokens reached the Ethereum composer");
+        assertEq(composer.lastSrcEid(), SEI_EID, "composer sees Sei as the source");
     }
 }

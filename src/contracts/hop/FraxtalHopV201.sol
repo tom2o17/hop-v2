@@ -83,7 +83,9 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
         if (isDuplicateMessage) return;
 
         // Extract the composed message from the delivered message using the MsgCodec
-        HopMessage memory hopMessage = abi.decode(OFTComposeMsgCodec.composeMsg(_message), (HopMessage));
+        (HopMessage memory hopMessage, uint128 composeValue) = _decodeHopMessage(
+            OFTComposeMsgCodec.composeMsg(_message)
+        );
         uint256 amountLD = OFTComposeMsgCodec.amountLD(_message);
 
         // An untrusted hop message means that the composer on the source chain is not the RemoteHop.  When the composer
@@ -100,15 +102,14 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
         if (address(uint160(uint256(hopMessage.recipient))) == address(0)) revert ZeroRecipient();
 
         if (hopMessage.dstEid == FRAXTAL_EID) {
-            // msg.value is the compose value the source requested, delivered by the executor
-            _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _value: msg.value });
+            _deliverCompose({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _composeValue: composeValue });
         } else {
             _sendToDestination({
                 _oft: _oft,
                 _amountLD: removeDust(_oft, amountLD),
                 _isTrustedHopMessage: isTrustedHopMessage,
                 _hopMessage: hopMessage,
-                _composeValue: 0
+                _composeValue: composeValue
             });
             emit Hop(_oft, hopMessage.srcEid, hopMessage.dstEid, hopMessage.recipient, amountLD);
         }
@@ -139,7 +140,7 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
             options = OptionsBuilder.addExecutorLzComposeOption(options, 0, _hopMessage.dstGas, _composeValue);
             sendParam.extraOptions = options;
 
-            sendParam.composeMsg = abi.encode(_hopMessage);
+            sendParam.composeMsg = _encodeHopMessage(_hopMessage, _composeValue);
         }
     }
 }
