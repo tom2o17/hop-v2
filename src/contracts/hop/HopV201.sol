@@ -82,6 +82,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     error LengthMismatch();
     error ComposeNotPending();
     error ComposeValueUnsupported();
+    error InsufficientComposeValue();
 
     modifier onlyAuthorized() {
         if (!(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(PAUSER_ROLE, msg.sender))) {
@@ -152,9 +153,12 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     }
 
     /// @notice Send an OFT with encoded data and native value for the destination composer
-    /// @dev The value reaches the recipient as the msg.value of IHopComposerPayable.hopCompose. The executor caps the
-    ///      native amount per message (quote reverts above it). If the destination compose reverts, the executor's
-    ///      value is not kept with the message: a retry must supply it again.
+    /// @dev The value is encoded in the hop message, so it is covered by the DVN verification, and reaches the
+    ///      recipient as the msg.value of IHopComposerPayable.hopCompose. The destination hop refuses a delivery
+    ///      that brings less than the encoded value, so an lzCompose executed with no value reverts and stays
+    ///      retryable at the endpoint. A remote to remote send goes through the Fraxtal hub, which pays the second
+    ///      leg including the value; quote() charges for it at the source. The executor caps the native amount per
+    ///      message (quote reverts above it).
     /// @param _composeValue Native amount, in the destination chain's gas token, to deliver with the compose
     function sendOFTWithComposeValue(
         address _oft,
@@ -186,7 +190,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         HopV2Storage storage $ = _getHopV2Storage();
         if ($.paused) revert HopPaused();
         if (!$.approvedOft[_oft]) revert InvalidOFT();
-        _checkComposeValue({ _dstEid: _dstEid, _data: _data, _composeValue: _composeValue });
+        _checkComposeValue({ _data: _data, _composeValue: _composeValue });
 
         // generate hop message
         HopMessage memory hopMessage = HopMessage({
@@ -255,7 +259,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     ) public view returns (uint256) {
         // Same recipient and value checks as sendOFT, so the quote and the send agree on these inputs.
         if (address(uint160(uint256(_recipient))) == address(0)) revert ZeroRecipient();
-        _checkComposeValue({ _dstEid: _dstEid, _data: _data, _composeValue: _composeValue });
+        _checkComposeValue({ _data: _data, _composeValue: _composeValue });
         uint32 localEid_ = localEid();
         if (_dstEid == localEid_) return _composeValue;
 
@@ -277,7 +281,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         MessagingFee memory fee = IOFT(_oft).quoteSend(sendParam, false);
         uint256 hopFeeOnFraxtal = (_dstEid == FRAXTAL_EID || localEid_ == FRAXTAL_EID)
             ? 0
-            : quoteHop(_dstEid, _dstGas, _data);
+            : _quoteHop(_dstEid, _dstGas, _data, _composeValue);
         return fee.nativeFee + hopFeeOnFraxtal;
     }
 
@@ -285,11 +289,17 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     /// @param _dstEid Destination EID
     /// @param _dstGas Amount of gas to forward to the destination
     /// @param _data Encoded data to pass to the destination
-    function quoteHop(
+    function quoteHop(uint32 _dstEid, uint128 _dstGas, bytes memory _data) public view override returns (uint256) {
+        return _quoteHop(_dstEid, _dstGas, _data, 0);
+    }
+
+    /// @dev quoteHop() plus the executor's charge for delivering _composeValue with the destination compose
+    function _quoteHop(
         uint32 _dstEid,
         uint128 _dstGas,
-        bytes memory _data
-    ) public view override returns (uint256 finalFee) {
+        bytes memory _data,
+        uint128 _composeValue
+    ) internal view returns (uint256 finalFee) {
         HopV2Storage storage $ = _getHopV2Storage();
         FeeMultipliers memory multipliers = $.feeMultipliers[_dstEid];
 
@@ -297,18 +307,33 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         if (multipliers.dvn != 0) dvnFee = (dvnFee * multipliers.dvn) / BPS;
         bytes memory options = $.executorOptions[_dstEid];
         if (options.length == 0) options = hex"01001101000000000000000000000000000493E0";
-        if (_data.length != 0) {
-            if (_dstGas < 400_000) _dstGas = 400_000;
-            options = abi.encodePacked(options, hex"010013030000", _dstGas);
-        }
         // msg length = OFTCore._buildMsgAndOptions() =>
         //                OFTMsgCodec.encode() =>
         //                  abi.encodePacked(_sendTo, _amountShared, addressToBytes32(msg.sender), _composeMsg)
         // _sendTo = 32, _amountShared = 8 (uint64), addressToBytes32(msg.sender) = 32,
         // _composeMsg = 288 (abi.encode(HopMessage(0,0,0,bytes32(0),bytes32(0),new bytes(1)))) + _data.length
         // total = 32 + 8 + 32 + 288 + _data.length = 360 + _data.length
-        uint256 executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), 360 + _data.length, options);
+        // A compose value adds one word: abi.encode(hopMessage, composeValue)
+        uint256 msgLength = 360 + _data.length + (_composeValue == 0 ? 0 : 32);
+        uint256 executorFee;
+        uint256 valueFee;
+        if (_data.length != 0) {
+            if (_dstGas < 400_000) _dstGas = 400_000;
+            bytes memory gasOptions = abi.encodePacked(options, hex"010013030000", _dstGas);
+            executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, gasOptions);
+            if (_composeValue != 0) {
+                // Same compose option with the value: length 35 = type (1) + index (2) + gas (16) + value (16).
+                // The difference is the executor's charge for the value alone. It is kept out of the executor
+                // multiplier, which calibrates gas pricing per lane: applied to the value it would discount a
+                // real transfer the hub pays in full (0.4951x on Sei -> Ethereum).
+                bytes memory valueOptions = abi.encodePacked(options, hex"010023030000", _dstGas, _composeValue);
+                valueFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, valueOptions) - executorFee;
+            }
+        } else {
+            executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, options);
+        }
         if (multipliers.executor != 0) executorFee = (executorFee * multipliers.executor) / BPS;
+        executorFee += valueFee;
         uint256 totalFee = dvnFee * $.numDVNs + executorFee;
         uint256 treasuryFee = ILayerZeroTreasury($.TREASURY).getFee(address(this), _dstEid, totalFee, false);
         if (multipliers.treasury != 0) treasuryFee = (treasuryFee * multipliers.treasury) / BPS;
@@ -323,6 +348,47 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     }
 
     // internal methods
+
+    /// @dev Final delivery of an lzCompose on this chain. lzCompose is permissionless, so anyone can execute it with
+    ///      any msg.value: refuse less than the value encoded in the hop message. The revert leaves the compose queued
+    ///      at the endpoint for a retry with the value. Exactly the encoded value is forwarded; any excess stays on the
+    ///      hop (recoverable by RECOVER_ETH_ROLE), as there is no refund address: msg.sender is the endpoint and the
+    ///      executor's own option carries the exact value.
+    function _deliverCompose(
+        address _oft,
+        uint256 _amount,
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
+    ) internal {
+        if (msg.value < _composeValue) revert InsufficientComposeValue();
+        _sendLocal({ _oft: _oft, _amount: _amount, _hopMessage: _hopMessage, _value: _composeValue });
+    }
+
+    /// @dev Encode the hop message for the compose payload. Without value the encoding is unchanged from earlier
+    ///      versions. With value it is abi.encode(hopMessage, composeValue): decoders that read only (HopMessage)
+    ///      follow the leading offset and still decode the message.
+    function _encodeHopMessage(
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
+    ) internal pure returns (bytes memory) {
+        if (_composeValue == 0) return abi.encode(_hopMessage);
+        return abi.encode(_hopMessage, _composeValue);
+    }
+
+    /// @dev Decode a compose payload written by _encodeHopMessage, telling the two forms apart by the leading offset
+    ///      (0x20 for (HopMessage), 0x40 for (HopMessage, uint128)).
+    function _decodeHopMessage(
+        bytes memory _encoded
+    ) internal pure returns (HopMessage memory hopMessage, uint128 composeValue) {
+        uint256 head;
+        if (_encoded.length >= 32) {
+            assembly {
+                head := mload(add(_encoded, 32))
+            }
+        }
+        if (head == 0x40) return abi.decode(_encoded, (HopMessage, uint128));
+        hopMessage = abi.decode(_encoded, (HopMessage));
+    }
 
     /// @dev Send the OFT and execute hopCompose on this chain (locally)
     /// @param _value Native value to forward with the compose. Without data there is no compose and the value stays
@@ -389,7 +455,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         // Return the total amount charged in the send.  On fraxtal, this is only the native fee as there is no hop needed.
         uint256 hopFeeOnFraxtal = (_hopMessage.dstEid == FRAXTAL_EID || localEid() == FRAXTAL_EID)
             ? 0
-            : quoteHop(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data);
+            : _quoteHop(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data, _composeValue);
         return fee.nativeFee + hopFeeOnFraxtal;
     }
 
@@ -426,16 +492,9 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         }
     }
 
-    /// @dev Compose value needs a compose (data) and a destination hop that runs it directly: a local send, a remote
-    ///      chain to Fraxtal, or Fraxtal to a remote chain. A remote to remote send is composed on the Fraxtal hub,
-    ///      which pays the second leg itself, so value set at the source could not reach the destination composer.
-    function _checkComposeValue(uint32 _dstEid, bytes memory _data, uint128 _composeValue) internal view {
-        if (_composeValue == 0) return;
-        if (_data.length == 0) revert ComposeValueUnsupported();
-        uint32 localEid_ = localEid();
-        if (_dstEid != localEid_ && _dstEid != FRAXTAL_EID && localEid_ != FRAXTAL_EID) {
-            revert ComposeValueUnsupported();
-        }
+    /// @dev Compose value is delivered with the destination compose, so it needs data to compose with
+    function _checkComposeValue(bytes memory _data, uint128 _composeValue) internal pure {
+        if (_composeValue != 0 && _data.length == 0) revert ComposeValueUnsupported();
     }
 
     /// @dev Check the msg value of the tx
