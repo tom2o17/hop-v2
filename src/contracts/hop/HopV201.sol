@@ -27,6 +27,11 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     bytes32 public constant RECOVER_ETH_ROLE = 0xfedd0e52ab05da04684e0bc204015ae57756f9c216de6f3af64eea1589a09b0e;
     /// @dev 10_000 = 100% (1x), 1 = 0.01%
     uint256 internal constant BPS = 10_000;
+    /// @dev Premium on the compose value of a remote to remote send, in BPS (100 = 1%). The source collects the value
+    ///      in its own gas token and the Fraxtal hub pays it in FRAX, each priced by its own chain's LZ price feed.
+    ///      This is a margin for the spread between the two feeds. It does not correct a lane where the LZ executor
+    ///      multiplier differs between the source chain and Fraxtal.
+    uint256 internal constant REMOTE_VALUE_PREMIUM_BPS = 100;
 
     struct HopV2Storage {
         /// @dev EID of this chain
@@ -293,7 +298,9 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         return _quoteHop(_dstEid, _dstGas, _data, 0);
     }
 
-    /// @dev quoteHop() plus the executor's charge for delivering _composeValue with the destination compose
+    /// @dev quoteHop() plus the executor's charge for delivering _composeValue with the destination compose and the
+    ///      premium on it. Only a remote to remote send reaches this with a value: quoteWithComposeValue() and
+    ///      _sendToDestination() both skip the hop fee when either end is Fraxtal, so they charge the same amount.
     function _quoteHop(
         uint32 _dstEid,
         uint128 _dstGas,
@@ -328,6 +335,8 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
                 // real transfer the hub pays in full (0.4951x on Sei -> Ethereum).
                 bytes memory valueOptions = abi.encodePacked(options, hex"010023030000", _dstGas, _composeValue);
                 valueFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, valueOptions) - executorFee;
+                // Rounded up, so the premium is never truncated away on a small value
+                valueFee += (valueFee * REMOTE_VALUE_PREMIUM_BPS + BPS - 1) / BPS;
             }
         } else {
             executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, options);

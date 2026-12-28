@@ -6,7 +6,8 @@ pragma solidity ^0.8.0;
 ///         IHopComposerPayable.hopCompose. The destination hop reverts a delivery that brings less than the encoded
 ///         value, which leaves the compose retryable.
 /// @dev Any route is supported. A remote to remote send is forwarded by the Fraxtal hub, which pays the second leg
-///      and the value from its balance; quoteWithComposeValue() at the source includes both.
+///      and the value from its balance; quoteWithComposeValue() at the source includes both, plus a 1% premium on
+///      the value.
 interface IHopComposeValue {
     function sendOFTWithComposeValue(
         address _oft,
