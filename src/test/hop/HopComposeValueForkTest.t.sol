@@ -436,6 +436,10 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
     bytes32 internal liveImplementation;
 
     function setUp() public {
+        // CI does not define this one, so default to a public RPC
+        if (!vm.envExists("ETHEREUM_MAINNET_URL")) {
+            vm.setEnv("ETHEREUM_MAINNET_URL", "https://ethereum-rpc.publicnode.com");
+        }
         vm.createSelectFork(vm.envString("ETHEREUM_MAINNET_URL"));
         liveImplementation = vm.load(address(hop), IMPLEMENTATION_SLOT);
         _upgrade(address(hop), address(new RemoteHopV201()));
