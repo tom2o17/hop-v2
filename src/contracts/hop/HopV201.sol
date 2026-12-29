@@ -3,6 +3,7 @@ pragma solidity ^0.8.0;
 import { AccessControlEnumerableUpgradeable } from "@openzeppelin/contracts-upgradeable/access/extensions/AccessControlEnumerableUpgradeable.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import { OFTComposeMsgCodec } from "@layerzerolabs/oft-evm/contracts/libs/OFTComposeMsgCodec.sol";
 import { IMessagingComposer } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessagingComposer.sol";
@@ -16,7 +17,7 @@ import { IOFT2 } from "src/contracts/interfaces/IOFT2.sol";
 import { IHopV201, HopMessage, FeeMultipliers } from "src/contracts/interfaces/IHopV201.sol";
 import { IHopComposer } from "src/contracts/interfaces/IHopComposer.sol";
 import { IHopComposerPayable } from "src/contracts/interfaces/IHopComposerPayable.sol";
-import { IHopComposeValue } from "src/contracts/interfaces/IHopComposeValue.sol";
+import { IHopComposeValue, ComposeValueConfig } from "src/contracts/interfaces/IHopComposeValue.sol";
 
 /// @notice HopV201 is nearly identical to HopV2 except for the recover/recoverERC20()/recoverETH and feeMultipliers functions.
 contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeValue {
@@ -27,11 +28,6 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     bytes32 public constant RECOVER_ETH_ROLE = 0xfedd0e52ab05da04684e0bc204015ae57756f9c216de6f3af64eea1589a09b0e;
     /// @dev 10_000 = 100% (1x), 1 = 0.01%
     uint256 internal constant BPS = 10_000;
-    /// @dev Premium on the compose value of a remote to remote send, in BPS (100 = 1%). The source collects the value
-    ///      in its own gas token and the Fraxtal hub pays it in FRAX, each priced by its own chain's LZ price feed.
-    ///      This is a margin for the spread between the two feeds. It does not correct a lane where the LZ executor
-    ///      multiplier differs between the source chain and Fraxtal.
-    uint256 internal constant REMOTE_VALUE_PREMIUM_BPS = 100;
 
     struct HopV2Storage {
         /// @dev EID of this chain
@@ -60,6 +56,8 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         address TREASURY;
         /// @dev Multipliers applied to the quoteHop fee components per remote EID (10_000 = 1x, 0 = unset = 1x)
         mapping(uint32 eid => FeeMultipliers multipliers) feeMultipliers;
+        /// @dev Price and per-send cap of compose value on remote to remote sends, per remote EID (unset = refused)
+        mapping(uint32 eid => ComposeValueConfig config) composeValueConfig;
     }
 
     // keccak256(abi.encode(uint256(keccak256("frax.storage.HopV2")) - 1)) & ~bytes32(uint256(0xff))
@@ -75,6 +73,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     event MessageHash(address oft, uint32 indexed srcEid, uint64 indexed nonce, bytes32 indexed composeFrom);
     event RecoveredERC20(address token, uint256 amount);
     event RecoveredETH(uint256 amount);
+    event ComposeValueConfigSet(uint32 indexed eid, uint64 multiplier, uint128 maxValue);
 
     error InvalidOFT();
     error ZeroRecipient();
@@ -88,6 +87,8 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     error ComposeNotPending();
     error ComposeValueUnsupported();
     error InsufficientComposeValue();
+    error ComposeValueRouteNotSet(uint32 dstEid);
+    error ComposeValueAboveMax(uint256 composeValue, uint256 maxValue);
 
     modifier onlyAuthorized() {
         if (!(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(PAUSER_ROLE, msg.sender))) {
@@ -162,8 +163,9 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     ///      recipient as the msg.value of IHopComposerPayable.hopCompose. The destination hop refuses a delivery
     ///      that brings less than the encoded value, so an lzCompose executed with no value reverts and stays
     ///      retryable at the endpoint. A remote to remote send goes through the Fraxtal hub, which pays the second
-    ///      leg including the value; quote() charges for it at the source. The executor caps the native amount per
-    ///      message (quote reverts above it).
+    ///      leg including the value; quoteWithComposeValue() charges for it at the source. Such a send needs a
+    ///      composeValueConfig for the destination and is capped by its maxValue. The executor also caps the native
+    ///      amount per message (quote reverts above it).
     /// @param _composeValue Native amount, in the destination chain's gas token, to deliver with the compose
     function sendOFTWithComposeValue(
         address _oft,
@@ -298,9 +300,9 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         return _quoteHop(_dstEid, _dstGas, _data, 0);
     }
 
-    /// @dev quoteHop() plus the executor's charge for delivering _composeValue with the destination compose and the
-    ///      premium on it. Only a remote to remote send reaches this with a value: quoteWithComposeValue() and
-    ///      _sendToDestination() both skip the hop fee when either end is Fraxtal, so they charge the same amount.
+    /// @dev quoteHop() plus the charge for delivering _composeValue with the destination compose. Only a remote to
+    ///      remote send reaches this with a value: quoteWithComposeValue() and _sendToDestination() both skip the hop
+    ///      fee when either end is Fraxtal, so they charge the same amount and refuse the same values.
     function _quoteHop(
         uint32 _dstEid,
         uint128 _dstGas,
@@ -308,6 +310,11 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         uint128 _composeValue
     ) internal view returns (uint256 finalFee) {
         HopV2Storage storage $ = _getHopV2Storage();
+        if (_composeValue != 0) {
+            ComposeValueConfig memory config = $.composeValueConfig[_dstEid];
+            if (config.multiplier == 0) revert ComposeValueRouteNotSet(_dstEid);
+            if (_composeValue > config.maxValue) revert ComposeValueAboveMax(_composeValue, config.maxValue);
+        }
         FeeMultipliers memory multipliers = $.feeMultipliers[_dstEid];
 
         uint256 dvnFee = ILayerZeroDVN($.DVN).getFee(_dstEid, 5, address(this), "");
@@ -330,24 +337,31 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
             executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, gasOptions);
             if (_composeValue != 0) {
                 // Same compose option with the value: length 35 = type (1) + index (2) + gas (16) + value (16).
-                // The difference is the executor's charge for the value alone. It is kept out of the executor
-                // multiplier, which calibrates gas pricing per lane: applied to the value it would discount a
-                // real transfer the hub pays in full (0.4951x on Sei -> Ethereum).
+                // The difference is the executor's charge for the value alone.
                 bytes memory valueOptions = abi.encodePacked(options, hex"010023030000", _dstGas, _composeValue);
                 valueFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, valueOptions) - executorFee;
-                // Rounded up, so the premium is never truncated away on a small value
-                valueFee += (valueFee * REMOTE_VALUE_PREMIUM_BPS + BPS - 1) / BPS;
+                valueFee = _priceComposeValue(_dstEid, valueFee);
             }
         } else {
             executorFee = IExecutor($.EXECUTOR).getFee(_dstEid, address(this), msgLength, options);
         }
         if (multipliers.executor != 0) executorFee = (executorFee * multipliers.executor) / BPS;
-        executorFee += valueFee;
         uint256 totalFee = dvnFee * $.numDVNs + executorFee;
         uint256 treasuryFee = ILayerZeroTreasury($.TREASURY).getFee(address(this), _dstEid, totalFee, false);
         if (multipliers.treasury != 0) treasuryFee = (treasuryFee * multipliers.treasury) / BPS;
         finalFee = totalFee + treasuryFee;
-        finalFee = (finalFee * (BPS + $.hopFee)) / BPS;
+        finalFee = (finalFee * (BPS + $.hopFee)) / BPS + valueFee;
+    }
+
+    /// @dev What a remote to remote send pays for its compose value, from the local executor's charge for that value.
+    ///      The hub pays the value in FRAX at the Fraxtal executor's rate, so the local charge is scaled by the
+    ///      destination's composeValueConfig multiplier. feeMultipliers are not applied: they calibrate the gas part
+    ///      of the fee, and the value is a transfer the hub pays in full. Both divisions round up.
+    function _priceComposeValue(uint32 _dstEid, uint256 _executorValueFee) internal view returns (uint256 valueFee) {
+        HopV2Storage storage $ = _getHopV2Storage();
+        valueFee = Math.ceilDiv(_executorValueFee * $.composeValueConfig[_dstEid].multiplier, BPS);
+        valueFee += ILayerZeroTreasury($.TREASURY).getFee(address(this), _dstEid, valueFee, false);
+        valueFee = Math.ceilDiv(valueFee * (BPS + $.hopFee), BPS);
     }
 
     /// @notice Remove the dust amount of OFT so that the message passed is the message received
@@ -581,6 +595,32 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
         }
     }
 
+    /// @inheritdoc IHopComposeValue
+    function setComposeValueConfig(
+        uint32 _eid,
+        uint64 _multiplier,
+        uint128 _maxValue
+    ) external override onlyRole(DEFAULT_ADMIN_ROLE) {
+        _setComposeValueConfig(_eid, ComposeValueConfig({ multiplier: _multiplier, maxValue: _maxValue }));
+    }
+
+    /// @inheritdoc IHopComposeValue
+    function setComposeValueConfigBatch(
+        uint32[] calldata _eids,
+        ComposeValueConfig[] calldata _configs
+    ) external override onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (_eids.length != _configs.length) revert LengthMismatch();
+        for (uint256 i = 0; i < _eids.length; i++) {
+            _setComposeValueConfig(_eids[i], _configs[i]);
+        }
+    }
+
+    function _setComposeValueConfig(uint32 _eid, ComposeValueConfig memory _config) internal {
+        HopV2Storage storage $ = _getHopV2Storage();
+        $.composeValueConfig[_eid] = _config;
+        emit ComposeValueConfigSet(_eid, _config.multiplier, _config.maxValue);
+    }
+
     function setExecutorOptions(uint32 eid, bytes memory _options) public onlyRole(DEFAULT_ADMIN_ROLE) {
         HopV2Storage storage $ = _getHopV2Storage();
         $.executorOptions[eid] = _options;
@@ -674,6 +714,12 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeVal
     function feeMultipliers(uint32 eid) external view returns (FeeMultipliers memory) {
         HopV2Storage storage $ = _getHopV2Storage();
         return $.feeMultipliers[eid];
+    }
+
+    /// @inheritdoc IHopComposeValue
+    function composeValueConfig(uint32 _eid) external view override returns (ComposeValueConfig memory) {
+        HopV2Storage storage $ = _getHopV2Storage();
+        return $.composeValueConfig[_eid];
     }
 
     function executorOptions(uint32 eid) external view returns (bytes memory) {

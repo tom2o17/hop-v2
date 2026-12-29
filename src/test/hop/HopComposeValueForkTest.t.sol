@@ -8,7 +8,9 @@ import { IMessagingComposer } from "@layerzerolabs/lz-evm-protocol-v2/contracts/
 import { FraxtalHopV201 } from "src/contracts/hop/FraxtalHopV201.sol";
 import { RemoteHopV201 } from "src/contracts/hop/RemoteHopV201.sol";
 import { HopV201 } from "src/contracts/hop/HopV201.sol";
-import { HopMessage } from "src/contracts/interfaces/IHopV201.sol";
+import { HopMessage, FeeMultipliers } from "src/contracts/interfaces/IHopV201.sol";
+import { ComposeValueConfig } from "src/contracts/interfaces/IHopComposeValue.sol";
+import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import { SendParam, IOFT } from "@fraxfinance/layerzero-v2-upgradeable/oapp/contracts/oft/interfaces/IOFT.sol";
 import { IHopComposer } from "src/contracts/interfaces/IHopComposer.sol";
 
@@ -43,6 +45,18 @@ interface IExecutorFee {
         uint256 _calldataSize,
         bytes calldata _options
     ) external view returns (uint256);
+    function priceFeed() external view returns (address);
+}
+
+interface IPriceFeed {
+    function nativeTokenPriceUSD() external view returns (uint128);
+}
+
+/// @dev Treasury charging 10% of the worker fee, like LZ's with the fee switched on.
+contract TenPercentTreasury {
+    function getFee(address, uint32, uint256 _fee, bool) external pure returns (uint256) {
+        return _fee / 10;
+    }
 }
 
 interface IProxyAdmin {
@@ -62,6 +76,55 @@ abstract contract ComposeValueForkBase is FraxTest {
         vm.prank(admin.owner());
         admin.upgradeAndCall(_proxy, _implementation, "");
         assertEq(HopV201(payable(_proxy)).version(), "2.0.3", "upgraded");
+    }
+
+    function _setRoute(HopV201 _hop, uint32 _eid, uint64 _multiplier, uint128 _maxValue) internal {
+        vm.prank(_hop.getRoleMember(bytes32(0), 0));
+        _hop.setComposeValueConfig(_eid, _multiplier, _maxValue);
+    }
+
+    /// @dev ERC-7201 root of HopV2Storage
+    uint256 internal constant HOP_STORAGE = 0x6f2b5e4a4e4e1ee6e84aeabd150e6bcb39c4b05494d47809c3cd3d998f859100;
+
+    /// @dev Every HopV2Storage field that existed before composeValueConfig: raw slots 0 to 10, and one entry of each
+    ///      mapping read through the current implementation.
+    function _existingState(HopV201 _hop, address _oft, uint32 _eid) internal view returns (bytes memory out) {
+        for (uint256 i; i <= 10; ++i) out = abi.encodePacked(out, vm.load(address(_hop), bytes32(HOP_STORAGE + i)));
+        out = abi.encode(
+            out,
+            _hop.localEid(),
+            _hop.endpoint(),
+            _hop.paused(),
+            _hop.approvedOft(_oft),
+            _hop.remoteHop(_eid),
+            _hop.numDVNs(),
+            _hop.hopFee()
+        );
+        out = abi.encode(
+            out,
+            _hop.executorOptions(30_168),
+            _hop.EXECUTOR(),
+            _hop.DVN(),
+            _hop.TREASURY(),
+            _hop.feeMultipliers(_eid)
+        );
+    }
+
+    /// @dev Adding composeValueConfig leaves the live state alone: it takes slot 11, which is empty, and writing to it
+    ///      changes no earlier field.
+    function _checkStorageAppended(HopV201 _hop, address _liveImplementation, address _oft, uint32 _eid) internal {
+        bytes32 upgraded = vm.load(address(_hop), IMPLEMENTATION_SLOT);
+        vm.store(address(_hop), IMPLEMENTATION_SLOT, bytes32(uint256(uint160(_liveImplementation))));
+        assertEq(_hop.version(), "2.0.2", "live implementation");
+        bytes memory live = _existingState(_hop, _oft, _eid);
+        vm.store(address(_hop), IMPLEMENTATION_SLOT, upgraded);
+        assertEq(_existingState(_hop, _oft, _eid), live, "state kept by the upgrade");
+
+        bytes32 slot = keccak256(abi.encode(uint256(_eid), HOP_STORAGE + 11));
+        assertEq(vm.load(address(_hop), bytes32(HOP_STORAGE + 11)), bytes32(0), "slot 11 unused");
+        _setRoute(_hop, _eid, 12_345, 6 ether);
+        assertEq(uint256(vm.load(address(_hop), slot)), (uint256(6 ether) << 64) | 12_345, "entry under slot 11");
+        assertEq(_existingState(_hop, _oft, _eid), live, "earlier fields untouched");
     }
 
     function _composeMessage(
@@ -171,9 +234,11 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
     NonPayableComposer internal legacy;
     address internal endpoint;
     bytes32 internal ethereumHop;
+    address internal liveImplementation;
 
     function setUp() public {
         vm.createSelectFork(vm.envString("FRAXTAL_MAINNET_URL"));
+        liveImplementation = address(uint160(uint256(vm.load(address(hub), IMPLEMENTATION_SLOT))));
         _upgrade(address(hub), address(new FraxtalHopV201()));
         composer = new PayableComposer();
         legacy = new NonPayableComposer();
@@ -417,6 +482,23 @@ contract FraxtalHopComposeValueForkTest is ComposeValueForkBase {
         assertEq(m.dstEid, BASE_EID, "dstEid");
     }
 
+    function test_storage_appendedAfterLiveLayout() public {
+        _checkStorageAppended(hub, liveImplementation, FRXUSD_OFT, ETHEREUM_EID);
+    }
+
+    /// @dev Sends from Fraxtal pay the OFT's own fee and ignore the route config, set or not.
+    function test_toRemote_routeConfigNotUsed() public {
+        bytes32 to = _b32(address(composer));
+        uint256 quoted = hub.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, to, 10e18, 500_000, hex"01", 0.001 ether);
+        assertEq(hub.composeValueConfig(BASE_EID).multiplier, 0, "unset");
+        _setRoute(hub, BASE_EID, 50_000, 1);
+        assertEq(
+            hub.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, to, 10e18, 500_000, hex"01", 0.001 ether),
+            quoted,
+            "same quote with a price and a lower cap set"
+        );
+    }
+
     function test_valueWithoutData_reverts() public {
         vm.expectRevert(HopV201.ComposeValueUnsupported.selector);
         hub.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, _b32(address(composer)), 1e18, 0, "", 1);
@@ -443,6 +525,7 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
         vm.createSelectFork(vm.envString("ETHEREUM_MAINNET_URL"));
         liveImplementation = vm.load(address(hop), IMPLEMENTATION_SLOT);
         _upgrade(address(hop), address(new RemoteHopV201()));
+        _setRoute(hop, BASE_EID, 12_000, 0.02 ether);
     }
 
     /// @dev Ethereum -> Fraxtal: the user pays ETH for FRAX delivered with the compose, up to the executor's cap.
@@ -510,18 +593,19 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
         assertEq(m.dstEid, BASE_EID, "final destination");
     }
 
-    /// @dev Remote -> remote charges the executor's fee for the value plus 1%, rounded up. The quote is exactly what
-    ///      the send takes: one wei less reverts, and anything above it is refunded.
-    function testFuzz_remoteToRemote_premiumQuoteEqualsCharge(uint128 value, uint96 excess) public {
-        value = uint128(bound(value, 1, 0.02 ether)); // below the Base native cap
+    /// @dev Remote -> remote charges the executor's fee for the value times the route multiplier, rounded up. The quote
+    ///      is exactly what the send takes: one wei less reverts, and anything above it is refunded.
+    function testFuzz_remoteToRemote_quoteEqualsCharge(uint128 value, uint64 multiplier, uint96 excess) public {
+        value = uint128(bound(value, 1, 0.02 ether));
+        multiplier = uint64(bound(multiplier, 1, 100_000));
+        _setRoute(hop, BASE_EID, multiplier, value); // the cap is inclusive
         uint256 plain = hop.quote(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01");
         uint256 withValue = hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", value);
         // leg 1 and the hub's gas each price one more word of calldata when the message carries a value
         uint256 leg1Word = _leg1Fee(value) - _leg1Fee(0);
-        uint256 raw = _rawValueFee(value);
-        uint256 premium = (raw * 100 + 9999) / 10_000;
-        assertGe(withValue - plain, raw + premium, "value and premium charged");
-        assertLe(withValue - plain, raw + premium + leg1Word + _leg2WordFee(), "nothing else charged");
+        uint256 priced = (_rawValueFee(value) * multiplier + 9999) / 10_000;
+        assertGe(withValue - plain, priced, "value charged at the route's price");
+        assertLe(withValue - plain, priced + leg1Word + _leg2WordFee(), "nothing else charged");
 
         // not makeAddr("user"): that key is public and its mainnet account has an EIP-7702 delegation that sweeps ETH
         address user = address(0xBEEF46);
@@ -546,19 +630,156 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
         assertEq(address(hop).balance - hopNative, withValue - _leg1Fee(value), "hop keeps the whole second leg");
     }
 
-    /// @dev With the source collecting 99.01% of the hub's cost before the premium, the premium closes the gap.
-    function testFuzz_premiumCoversOnePercentSpread(uint128 value) public view {
-        value = uint128(bound(value, 1e9, 0.02 ether));
-        uint256 raw = _rawValueFee(value);
-        uint256 hubCost = (raw * 10_100) / 10_000; // the hub pays 1% more than the source's own rate
-        uint256 plain = hop.quote(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01");
-        uint256 charged = hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", value) - plain;
-        assertLt(raw, hubCost, "short without the premium");
-        assertGe(charged, hubCost, "covered with the premium");
+    /// @dev feeMultipliers calibrate gas and never touch the value: the price of a value on top of the smallest one
+    ///      is the same for any of them. Checked with the hop fee and the LZ treasury fee switched on.
+    function testFuzz_feeMultipliers_doNotPriceValue(uint128 value, uint64 dvn, uint64 executor, uint64 treas) public {
+        value = uint128(bound(value, 2, 0.02 ether));
+        vm.etch(hop.TREASURY(), type(TenPercentTreasury).runtimeCode);
+        vm.startPrank(hop.getRoleMember(bytes32(0), 0));
+        hop.setHopFee(100); // 1%
+        hop.setFeeMultipliers(BASE_EID, 0, 0, 0);
+        uint256 price = _priceOverOneWei(value);
+        hop.setFeeMultipliers(BASE_EID, dvn, executor, treas);
+        vm.stopPrank();
+        assertEq(_priceOverOneWei(value), price, "same price for the value");
+        assertEq(price, _expectedPrice(value) - _expectedPrice(1), "multiplier, treasury fee and hop fee");
     }
 
-    /// @dev No premium when Fraxtal is the destination: the quote is the OFT's own fee, value included.
-    function test_toFraxtal_noPremium() public view {
+    /// @dev Both quotes carry the extra calldata word, so the difference is the price of the value alone.
+    function _priceOverOneWei(uint128 _value) internal view returns (uint256) {
+        return
+            hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", _value) -
+            hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", 1);
+    }
+
+    /// @dev Route multiplier 1.2x, treasury 10%, hop fee 1%
+    function _expectedPrice(uint128 _value) internal view returns (uint256 price) {
+        price = (_rawValueFee(_value) * 12_000 + 9999) / 10_000;
+        price += price / 10;
+        price = (price * 10_100 + 9999) / 10_000;
+    }
+
+    /// @dev A destination without a config refuses value in the quote and in the send, and still takes sends without.
+    function test_remoteToRemote_routeNotSet_reverts() public {
+        _setRoute(hop, BASE_EID, 0, type(uint128).max);
+        bytes memory err = abi.encodeWithSelector(HopV201.ComposeValueRouteNotSet.selector, BASE_EID);
+        _expectValueRefused(1, err);
+        uint256 plain = hop.quote(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01");
+        assertEq(hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", 0), plain, "no value");
+        _sendAndCapture(
+            address(0xBEEF46),
+            BASE_EID,
+            hex"01",
+            hop.quote(FRXUSD_OFT, BASE_EID, TO, 1e18, 500_000, hex"01")
+        );
+    }
+
+    /// @dev The cap is inclusive, and one wei above it is refused in the quote and in the send.
+    function test_remoteToRemote_cap() public {
+        uint128 max = 0.003 ether;
+        _setRoute(hop, BASE_EID, 12_000, max);
+        _expectValueRefused(max + 1, abi.encodeWithSelector(HopV201.ComposeValueAboveMax.selector, max + 1, max));
+
+        uint256 quoted = hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", max);
+        address user = address(0xBEEF46);
+        deal(FRXUSD, user, 1e18);
+        deal(user, quoted);
+        vm.startPrank(user);
+        IERC20(FRXUSD).approve(address(hop), 1e18);
+        hop.sendOFTWithComposeValue{ value: quoted }(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", max);
+        vm.stopPrank();
+        assertEq(user.balance, 0, "sent at the cap for exactly the quote");
+
+        // a price without a cap refuses every value
+        _setRoute(hop, BASE_EID, 12_000, 0);
+        _expectValueRefused(1, abi.encodeWithSelector(HopV201.ComposeValueAboveMax.selector, 1, 0));
+    }
+
+    /// @dev The quote and the send revert with the same error, and the send leaves the user's funds alone.
+    function _expectValueRefused(uint128 _value, bytes memory _error) internal {
+        vm.expectRevert(_error);
+        hop.quoteWithComposeValue(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", _value);
+        address user = address(0xBEEF47);
+        deal(FRXUSD, user, 1e18);
+        deal(user, 1 ether);
+        vm.startPrank(user);
+        IERC20(FRXUSD).approve(address(hop), 1e18);
+        vm.expectRevert(_error);
+        hop.sendOFTWithComposeValue{ value: 1 ether }(FRXUSD_OFT, BASE_EID, TO, 1e18, 400_000, hex"01", _value);
+        vm.stopPrank();
+        assertEq(IERC20(FRXUSD).balanceOf(user), 1e18, "tokens kept");
+        assertEq(user.balance, 1 ether, "native kept");
+    }
+
+    /// @dev Same access as setFeeMultipliers: DEFAULT_ADMIN_ROLE only, so not a pauser either.
+    function test_setComposeValueConfig_onlyAdmin() public {
+        address admin = hop.getRoleMember(bytes32(0), 0);
+        address pauser = makeAddr("pauser");
+        bytes32 pauserRole = hop.PAUSER_ROLE();
+        vm.prank(admin);
+        hop.grantRole(pauserRole, pauser);
+        bytes memory err = abi.encodeWithSelector(
+            IAccessControl.AccessControlUnauthorizedAccount.selector,
+            pauser,
+            bytes32(0)
+        );
+        vm.startPrank(pauser);
+        vm.expectRevert(err);
+        hop.setFeeMultipliers(BASE_EID, 1, 1, 1);
+        vm.expectRevert(err);
+        hop.setComposeValueConfig(BASE_EID, 1, 1);
+        vm.expectRevert(err);
+        hop.setComposeValueConfigBatch(new uint32[](1), new ComposeValueConfig[](1));
+        vm.stopPrank();
+    }
+
+    function test_setComposeValueConfigBatch() public {
+        uint32[] memory eids = new uint32[](2);
+        (eids[0], eids[1]) = (BASE_EID, 30_280);
+        ComposeValueConfig[] memory configs = new ComposeValueConfig[](2);
+        configs[0] = ComposeValueConfig({ multiplier: 12_276, maxValue: 0.0064 ether });
+        configs[1] = ComposeValueConfig({ multiplier: type(uint64).max, maxValue: type(uint128).max });
+
+        vm.startPrank(hop.getRoleMember(bytes32(0), 0));
+        for (uint256 i; i < 2; ++i) {
+            vm.expectEmit(address(hop));
+            emit HopV201.ComposeValueConfigSet(eids[i], configs[i].multiplier, configs[i].maxValue);
+        }
+        hop.setComposeValueConfigBatch(eids, configs);
+        vm.expectRevert(HopV201.LengthMismatch.selector);
+        hop.setComposeValueConfigBatch(eids, new ComposeValueConfig[](1));
+        vm.stopPrank();
+
+        for (uint256 i; i < 2; ++i) {
+            ComposeValueConfig memory c = hop.composeValueConfig(eids[i]);
+            assertEq(c.multiplier, configs[i].multiplier, "multiplier");
+            assertEq(c.maxValue, configs[i].maxValue, "maxValue");
+        }
+    }
+
+    /// @dev The feeMultipliers setters keep their selectors, so calldata encoded for the live hop still applies.
+    function test_feeMultiplierSetters_unchanged() public {
+        assertEq(HopV201.setFeeMultipliers.selector, bytes4(0x697dd135), "setFeeMultipliers");
+        assertEq(HopV201.setFeeMultipliersBatch.selector, bytes4(0x4e5b8a9d), "setFeeMultipliersBatch");
+        vm.prank(hop.getRoleMember(bytes32(0), 0));
+        (bool ok, ) = address(hop).call(
+            abi.encodePacked(bytes4(0x4e5b8a9d), abi.encode(0x40, 0x80, 1, BASE_EID, 1, 1, 250_000, 10_000))
+        );
+        assertTrue(ok, "batch applied");
+        FeeMultipliers memory m = hop.feeMultipliers(BASE_EID);
+        assertEq(abi.encode(m), abi.encode(1, 250_000, 10_000), "stored");
+        assertEq(hop.composeValueConfig(BASE_EID).multiplier, 12_000, "route config untouched");
+    }
+
+    function test_storage_appendedAfterLiveLayout() public {
+        // setUp wrote one route: clear it so slot 11 is compared as the live hop has it
+        _setRoute(hop, BASE_EID, 0, 0);
+        _checkStorageAppended(hop, address(uint160(uint256(liveImplementation))), FRXUSD_OFT, BASE_EID);
+    }
+
+    /// @dev Fraxtal as the destination needs no route config: the quote is the OFT's own fee, value included.
+    function test_toFraxtal_routeConfigNotUsed() public view {
+        assertEq(hop.composeValueConfig(FRAXTAL_EID).multiplier, 0, "unset");
         uint128 value = 7 ether;
         uint256 quoted = hop.quoteWithComposeValue(FRXUSD_OFT, FRAXTAL_EID, TO, 100e18, 1_000_000, hex"01", value);
         HopMessage memory m = HopMessage({
@@ -628,7 +849,7 @@ contract RemoteHopComposeValueForkTest is ComposeValueForkBase {
         return packet;
     }
 
-    /// @dev The Ethereum executor's charge for delivering _value on Base, before the premium.
+    /// @dev The Ethereum executor's charge for delivering _value on Base, before the route multiplier.
     function _rawValueFee(uint128 _value) internal view returns (uint256) {
         bytes memory base = _baseOptions();
         return
@@ -753,6 +974,8 @@ contract RemoteToRemoteComposeValueForkTest is ComposeValueForkBase {
     uint256 internal seiFork;
     uint256 internal fraxtalFork;
     uint256 internal ethFork;
+    /// @dev Counts down, clear of the nonces already processed on the live hub
+    uint64 internal nonce = type(uint64).max;
 
     function setUp() public {
         seiFork = vm.createFork(vm.envOr("SEI_MAINNET_URL", string("https://sei-evm-rpc.publicnode.com")));
@@ -767,9 +990,98 @@ contract RemoteToRemoteComposeValueForkTest is ComposeValueForkBase {
         vm.etch(COMPOSER, type(PayableComposer).runtimeCode);
     }
 
-    /// @dev The Sei executor's charge for delivering _value on Ethereum, with no hop multiplier applied.
+    /// @dev USD price of the chain's gas token in its LZ price feed (1e20 = $1)
+    function _nativeUsd(HopV201 _hop) internal view returns (uint256) {
+        return IPriceFeed(IExecutorFee(_hop.EXECUTOR()).priceFeed()).nativeTokenPriceUSD();
+    }
+
+    /// @dev Route multiplier for the current fork's lane into _dstEid, as scripts/generateComposeValueConfig.ts derives
+    ///      it but at LZ feed prices: the hub's charge for the value over the source's, plus 20%.
+    function _routeMultiplier(uint256 _srcFork, uint32 _dstEid, uint128 _value) internal returns (uint64) {
+        vm.selectFork(fraxtalFork);
+        uint256 hubUsd = _rawValueFee(HopV201(payable(HUB)), _dstEid, 400_000, _value) *
+            _nativeUsd(HopV201(payable(HUB)));
+        vm.selectFork(_srcFork);
+        uint256 srcUsd = _rawValueFee(HopV201(payable(HOP)), _dstEid, 400_000, _value) *
+            _nativeUsd(HopV201(payable(HOP)));
+        return uint64((hubUsd * 12_000 + srcUsd - 1) / srcUsd);
+    }
+
+    /// @dev What the value adds to a source quote and to the hub's real spend on the second leg, both in USD (1e38).
+    function _valueChargedAndSpent(
+        uint256 _srcFork,
+        address _srcOft,
+        uint32 _srcEid,
+        uint32 _dstEid,
+        uint128 _value
+    ) internal returns (uint256 charged, uint256 spent) {
+        bytes32 to = bytes32(uint256(uint160(COMPOSER)));
+        vm.selectFork(_srcFork);
+        HopV201 src = HopV201(payable(HOP));
+        charged =
+            (src.quoteWithComposeValue(_srcOft, _dstEid, to, 1e18, 400_000, hex"01", _value) -
+                src.quote(_srcOft, _dstEid, to, 1e18, 400_000, hex"01")) *
+            _nativeUsd(src);
+
+        vm.selectFork(fraxtalFork);
+        FraxtalHopV201 hub = FraxtalHopV201(payable(HUB));
+        deal(FRAXTAL_FRXUSD, HUB, IERC20(FRAXTAL_FRXUSD).balanceOf(HUB) + 2e18);
+        bytes32 from = hub.remoteHop(_srcEid);
+        address fraxtalEndpoint = hub.endpoint();
+        uint256[3] memory balance;
+        balance[0] = HUB.balance;
+        vm.startPrank(fraxtalEndpoint);
+        hub.lzCompose(
+            FRAXTAL_FRXUSD_OFT,
+            bytes32(0),
+            _composeMessage(_srcEid, _dstEid, from, COMPOSER, hex"01", 1e18, --nonce),
+            address(0),
+            ""
+        );
+        balance[1] = HUB.balance;
+        hub.lzCompose(
+            FRAXTAL_FRXUSD_OFT,
+            bytes32(0),
+            _composeMessage(_srcEid, _dstEid, from, COMPOSER, hex"01", 1e18, --nonce, _value),
+            address(0),
+            ""
+        );
+        balance[2] = HUB.balance;
+        vm.stopPrank();
+        spent = ((balance[1] - balance[2]) - (balance[0] - balance[1])) * _nativeUsd(hub);
+    }
+
+    /// @dev On the lanes tested the source collects what the hub then spends on the value. Ethereum -> Robinhood is a
+    ///      lane where the source executor's own rate is less than half of the hub's.
+    function test_routeMultiplier_coversHubValueCost() public {
+        uint32 robinhood = 30_416;
+        uint128 value = 0.005 ether;
+        uint256[3] memory forks = [ethFork, ethFork, seiFork];
+        uint32[3] memory src = [ETHEREUM_EID, ETHEREUM_EID, SEI_EID];
+        uint32[3] memory dst = [robinhood, BASE_EID, robinhood];
+        for (uint256 i; i < 3; ++i) {
+            uint64 multiplier = _routeMultiplier(forks[i], dst[i], value);
+            address oft = forks[i] == ethFork ? ETH_FRXUSD_OFT : SEI_FRXUSD_OFT;
+            vm.selectFork(forks[i]);
+            _setRoute(HopV201(payable(HOP)), dst[i], multiplier, value);
+            (uint256 charged, uint256 spent) = _valueChargedAndSpent(forks[i], oft, src[i], dst[i], value);
+            emit log_named_uint("multiplier", multiplier);
+            emit log_named_decimal_uint("charged (USD)", charged, 38);
+            emit log_named_decimal_uint("spent by the hub (USD)", spent, 38);
+            assertGe(charged, spent, "covered");
+            assertLe(charged, (spent * 13) / 10, "not far above the 20% margin");
+            if (i == 0) {
+                vm.selectFork(forks[i]);
+                _setRoute(HopV201(payable(HOP)), dst[i], 10_000, value);
+                (charged, spent) = _valueChargedAndSpent(forks[i], oft, src[i], dst[i], value);
+                assertLt(charged * 2, spent, "less than half covered at 1x");
+            }
+        }
+    }
+
+    /// @dev The local executor's charge for delivering _value on _dstEid, with no hop multiplier applied.
     function _rawValueFee(
-        RemoteHopV201 _hop,
+        HopV201 _hop,
         uint32 _dstEid,
         uint128 _dstGas,
         uint128 _value
@@ -794,15 +1106,16 @@ contract RemoteToRemoteComposeValueForkTest is ComposeValueForkBase {
         bytes32 to = bytes32(uint256(uint160(COMPOSER)));
 
         // Leg 1, on Sei: the user pays the first leg plus the hub's second leg, value included, up front.
-        vm.selectFork(seiFork);
+        uint64 multiplier = _routeMultiplier(seiFork, ETHEREUM_EID, value);
         RemoteHopV201 seiHop = RemoteHopV201(payable(HOP));
+        _setRoute(seiHop, ETHEREUM_EID, multiplier, value);
         uint256 plain = seiHop.quote(SEI_FRXUSD_OFT, ETHEREUM_EID, to, amount, dstGas, hex"01");
         uint256 total = seiHop.quoteWithComposeValue(SEI_FRXUSD_OFT, ETHEREUM_EID, to, amount, dstGas, hex"01", value);
         assertGt(total, plain, "value is charged at the source");
-        // The value is charged at the executor's own rate, not discounted by the lane's executor multiplier (which
-        // calibrates gas only and is below 1x on Sei -> Ethereum): the hub pays the full value on the second leg.
-        uint256 rawValue = _rawValueFee(seiHop, ETHEREUM_EID, dstGas, value);
-        assertGe(total - plain, (rawValue * 10_100) / 10_000, "value and premium not discounted");
+        // The value is charged at the executor's rate times the route multiplier. The lane's executor multiplier in
+        // feeMultipliers calibrates gas only and does not apply.
+        uint256 priced = (_rawValueFee(seiHop, ETHEREUM_EID, dstGas, value) * multiplier + 9999) / 10_000;
+        assertGe(total - plain, priced, "value charged at the route's price");
 
         address user = makeAddr("user");
         deal(SEI_FRXUSD_OFT, user, amount);
@@ -869,7 +1182,7 @@ contract RemoteToRemoteComposeValueForkTest is ComposeValueForkBase {
         assertLt(HUB.balance, hubNative, "hub paid the second leg");
         emit log_named_uint("hub second-leg cost (FRAX wei)", hubNative - HUB.balance);
         emit log_named_uint("second-leg fee kept by the Sei hop (SEI wei)", hopFeeKept);
-        emit log_named_uint("of which value and premium (SEI wei)", rawValue + (rawValue * 100 + 9999) / 10_000);
+        emit log_named_uint("of which value (SEI wei)", priced);
 
         (bytes32 guid2, bytes memory options2, bytes memory composeMsg2) = _sentPacket();
         assertTrue(_contains(options2, abi.encodePacked(uint16(0), dstGas, value)), "value dropped on Ethereum");
